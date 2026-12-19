@@ -2,33 +2,47 @@ use std::path::Path;
 
 use crate::commands::OutputFormat;
 use crate::config::{load_config, CHANGELOGS_DIR};
-use crate::entry::load_entries;
+use crate::entry::{load_carried_entries, load_entries};
 use crate::error::ChangelogError;
 use crate::format::{to_json, VersionOutput};
 use crate::release::next_release;
+use crate::semver::PreTag;
 use crate::version_file::VersionFiles;
 
-pub fn run(format: OutputFormat) -> Result<(), ChangelogError> {
+pub fn run(format: OutputFormat, pre: Option<PreTag>) -> Result<(), ChangelogError> {
+    let pre = pre.as_ref();
     let rendered = match format {
-        OutputFormat::Text => next_version()?,
-        OutputFormat::Json => to_json(&prepare()?)?,
+        OutputFormat::Text => prepare(pre)?.next_version,
+        OutputFormat::Json => to_json(&prepare(pre)?)?,
     };
     println!("{rendered}");
     Ok(())
 }
 
-fn prepare() -> Result<VersionOutput, ChangelogError> {
+fn prepare(pre: Option<&PreTag>) -> Result<VersionOutput, ChangelogError> {
     let config = load_config()?;
-    let loaded = load_entries(Path::new(CHANGELOGS_DIR))?;
-    // No entries wins over a missing or unparseable version, matching bundle.
-    if loaded.is_empty() {
+    let entries: Vec<_> = load_entries(Path::new(CHANGELOGS_DIR))?
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .collect();
+    // R5: a prerelease ships something new, so `--pre` with nothing pending fails before
+    // a malformed carried entry or a missing version file can mask the empty set.
+    if pre.is_some() && entries.is_empty() {
         return Err(ChangelogError::NoEntries);
     }
-    let entries: Vec<_> = loaded.into_iter().map(|(_, entry)| entry).collect();
+    let carried: Vec<_> = load_carried_entries()?
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .collect();
+    // No entries wins over a missing or unparseable version, matching bundle.
+    // Carried entries alone still release the final version.
+    if entries.is_empty() && carried.is_empty() {
+        return Err(ChangelogError::NoEntries);
+    }
 
     let files = VersionFiles::open(&config.version_files)?;
-    let release = next_release(&config, &files, &entries)?;
-    // `entries` is non-empty, so `bump` is set and `next` is set iff `current` is.
+    let release = next_release(&config, &files, &entries, &carried, pre)?;
+    // Pending or carried entries exist, so `bump` is set and `next` is set iff `current` is.
     match (release.current, release.bump, release.next) {
         (Some(current), Some(bump), Some(next)) => Ok(VersionOutput {
             current_version: current.to_string(),
@@ -41,10 +55,6 @@ fn prepare() -> Result<VersionOutput, ChangelogError> {
     }
 }
 
-fn next_version() -> Result<String, ChangelogError> {
-    Ok(prepare()?.next_version)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -55,7 +65,7 @@ mod tests {
     fn next_in(dir: &std::path::Path) -> Result<String, ChangelogError> {
         let prev = std::env::current_dir().unwrap();
         std::env::set_current_dir(dir).unwrap();
-        let result = next_version();
+        let result = prepare(None).map(|output| output.next_version);
         std::env::set_current_dir(prev).unwrap();
         result
     }
@@ -111,5 +121,35 @@ mod tests {
         .unwrap();
         let next = next_in(dir.path()).expect("four-part MSBuild version must parse");
         assert_eq!(next, "1.1.0.0");
+    }
+
+    /// #136 T136-10: `version` graduates a prerelease current version read from `package.json`.
+    #[test]
+    #[serial]
+    fn version_graduates_a_prerelease_package_json() {
+        let dir = TempDir::new().unwrap();
+        let changelogs = dir.path().join(".changelogs");
+        std::fs::create_dir_all(&changelogs).unwrap();
+        let config = Config {
+            version_files: vec!["package.json".into()],
+            ..Config::default()
+        };
+        std::fs::write(
+            changelogs.join("config.yml"),
+            serde_yaml::to_string(&config).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            changelogs.join("entry.yml"),
+            "title: x\ntype: feat\nbump: minor\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            "{\"name\":\"x\",\"version\":\"1.0.0-rc.1\"}\n",
+        )
+        .unwrap();
+        let next = next_in(dir.path()).expect("a prerelease current version must parse");
+        assert_eq!(next, "1.0.0");
     }
 }

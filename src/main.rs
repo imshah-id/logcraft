@@ -18,6 +18,7 @@ use commands::gen::GenArgs;
 use commands::OutputFormat;
 use entry::{BumpLevel, EntryType};
 use error::ChangelogError;
+use semver::PreTag;
 use std::process;
 
 #[derive(Parser)]
@@ -78,6 +79,10 @@ enum Commands {
         /// Output format (text or json)
         #[arg(long, value_enum, default_value_t)]
         format: OutputFormat,
+
+        /// Compute a prerelease version with this identifier (e.g. rc)
+        #[arg(long, value_name = "ID", value_parser = parse_pre)]
+        pre: Option<PreTag>,
     },
 
     /// Check that entries are valid and that a change needing one has one
@@ -112,6 +117,10 @@ enum Commands {
         /// Target version (auto-calculated if omitted)
         version: Option<String>,
 
+        /// Bundle a prerelease with this identifier (e.g. rc); its entries move to .changelogs/prerelease/
+        #[arg(long, value_name = "ID", value_parser = parse_pre, conflicts_with = "version")]
+        pre: Option<PreTag>,
+
         /// Print output only, make no file changes
         #[arg(long)]
         dry_run: bool,
@@ -136,6 +145,10 @@ fn parse_command(s: &str) -> Result<String, String> {
 
 fn parse_base(s: &str) -> Result<String, String> {
     entry::non_blank(s).ok_or_else(|| "--base cannot be empty".into())
+}
+
+fn parse_pre(s: &str) -> Result<PreTag, String> {
+    s.parse()
 }
 
 fn parse_bump(s: &str) -> Result<BumpLevel, String> {
@@ -177,7 +190,7 @@ fn main() {
 
         Commands::Status { format } => commands::status::run(format),
 
-        Commands::Version { format } => commands::version::run(format),
+        Commands::Version { format, pre } => commands::version::run(format, pre),
 
         Commands::Check {
             base,
@@ -201,11 +214,13 @@ fn main() {
 
         Commands::Bundle {
             version,
+            pre,
             dry_run,
             keep,
             format,
         } => commands::bundle::run(BundleArgs {
             version,
+            pre,
             dry_run,
             keep,
             format,
